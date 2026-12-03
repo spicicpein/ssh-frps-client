@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,8 +15,10 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/crypto/hkdf"
@@ -79,6 +82,12 @@ func run(args []string) error {
 		fmt.Printf("Fingerprint: %s\n", ssh.FingerprintSHA256(pub))
 		return nil
 	}
+	if args[0] == "serve" {
+		return runServe(args[1:])
+	}
+	if args[0] == "rpc" {
+		return runRPC(args[1:])
+	}
 
 	fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	address := fs.String("address", "", "server Yggdrasil IPv6 address (system Yggdrasil routing)")
@@ -120,8 +129,188 @@ func run(args []string) error {
 
 	params := map[string]any{}
 	if op == "hello" {
-		params = map[string]any{"client": "ssh-frps-client/0.1.0", "protocol": 1}
+		params = map[string]any{"client": "winssh-tunnel-CLIENT/0.1", "protocol": 1}
 	}
+	remoteOp := op
+	if op == "ports" {
+		remoteOp = "ports.list"
+	}
+	result, err := client.call(remoteOp, params)
+	if err != nil {
+		return err
+	}
+	var pretty bytes.Buffer
+	if err := json.Indent(&pretty, result, "", "  "); err != nil {
+		return fmt.Errorf("invalid JSON response: %w", err)
+	}
+	fmt.Println(pretty.String())
+	return nil
+}
+
+func runServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	address := fs.String("address", "", "server Yggdrasil IPv6 address (system Yggdrasil routing)")
+	port := fs.Int("port", 22, "control SSH port")
+	tokenFile := fs.String("token-file", "", "path to a file containing the control token")
+	timeout := fs.Duration("timeout", 15*time.Second, "connection timeout")
+	socks := fs.String("socks", "", "local SOCKS5 listen address (loopback only, e.g. 127.0.0.1:1080)")
+	autoPorts := fs.Bool("auto-ports", false, "open all configured server ports from ports.list")
+	var forwards stringList
+	fs.Var(&forwards, "forward", "local-port=server-host:server-port (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *address == "" || *tokenFile == "" {
+		return errors.New("serve requires --address and --token-file")
+	}
+	if *port < 1 || *port > 65535 {
+		return errors.New("port must be between 1 and 65535")
+	}
+	if *timeout <= 0 || *timeout > 2*time.Minute {
+		return errors.New("timeout must be greater than 0 and at most 2m")
+	}
+	if err := validateYggAddress(*address); err != nil {
+		return err
+	}
+	if *socks == "" && len(forwards) == 0 && !*autoPorts {
+		return errors.New("serve requires at least one --forward or --socks listener")
+	}
+	token, err := os.ReadFile(*tokenFile)
+	if err != nil {
+		return err
+	}
+	signer, err := deriveSigner(token)
+	if err != nil {
+		return err
+	}
+	client, err := connect(*address, *port, *timeout, signer)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	if *autoPorts {
+		result, err := client.call("ports.list", map[string]any{})
+		if err != nil {
+			return fmt.Errorf("list server ports: %w", err)
+		}
+		var listing struct {
+			Proxies []struct {
+				Name      string `json:"name"`
+				LocalPort int    `json:"local_port"`
+			} `json:"proxies"`
+		}
+		if err := json.Unmarshal(result, &listing); err != nil {
+			return fmt.Errorf("decode ports.list: %w", err)
+		}
+		for _, proxy := range listing.Proxies {
+			if proxy.LocalPort < 1 || proxy.LocalPort > 65535 {
+				continue
+			}
+			listener, chosen, err := listenForwardPort(proxy.LocalPort)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Skipping %s (port %d): %v\n", proxy.Name, proxy.LocalPort, err)
+				continue
+			}
+			target := net.JoinHostPort("127.0.0.1", fmt.Sprint(proxy.LocalPort))
+			fmt.Fprintf(os.Stderr, "Forwarding %s: 127.0.0.1:%d -> %s\n", proxy.Name, chosen, target)
+			go serveForward(listener, client.client, target)
+		}
+	}
+	for _, spec := range forwards {
+		localPort, target, err := parseForwardSpec(spec)
+		if err != nil {
+			return err
+		}
+		listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(localPort)))
+		if err != nil {
+			return fmt.Errorf("listen for %s: %w", spec, err)
+		}
+		fmt.Fprintf(os.Stderr, "Forwarding 127.0.0.1:%d -> %s\n", localPort, target)
+		go serveForward(listener, client.client, target)
+	}
+	if *socks != "" {
+		if err := validateLoopbackListen(*socks); err != nil {
+			return err
+		}
+		listener, err := net.Listen("tcp", *socks)
+		if err != nil {
+			return fmt.Errorf("listen for SOCKS5: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "SOCKS5 listening on %s (no authentication; loopback only)\n", listener.Addr())
+		go serveSOCKS(listener, client.client)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	fmt.Fprintln(os.Stderr, "Connected. Press Ctrl+C to stop. Automatic reconnect is not implemented yet.")
+	<-ctx.Done()
+	return nil
+}
+
+type stringList []string
+
+func (s *stringList) String() string         { return strings.Join(*s, ",") }
+func (s *stringList) Set(value string) error { *s = append(*s, value); return nil }
+
+func runRPC(args []string) error {
+	if len(args) == 0 {
+		return errors.New("rpc requires an operation, e.g. config.get")
+	}
+	op := args[0]
+	if len(op) > 64 {
+		return errors.New("operation name is too long")
+	}
+	for _, r := range op {
+		if !(r >= 'a' && r <= 'z') && r != '.' {
+			return errors.New("operation name may contain only lowercase letters and dots")
+		}
+	}
+	fs := flag.NewFlagSet("rpc", flag.ContinueOnError)
+	address := fs.String("address", "", "server Yggdrasil IPv6 address (system Yggdrasil routing)")
+	port := fs.Int("port", 22, "control SSH port")
+	tokenFile := fs.String("token-file", "", "path to a file containing the control token")
+	paramsFile := fs.String("params-file", "", "file containing JSON params object")
+	timeout := fs.Duration("timeout", 15*time.Second, "connection timeout")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	if *address == "" || *tokenFile == "" {
+		return errors.New("rpc requires --address and --token-file")
+	}
+	if *port < 1 || *port > 65535 {
+		return errors.New("port must be between 1 and 65535")
+	}
+	if *timeout <= 0 || *timeout > 2*time.Minute {
+		return errors.New("timeout must be greater than 0 and at most 2m")
+	}
+	if err := validateYggAddress(*address); err != nil {
+		return err
+	}
+	params := map[string]any{}
+	if *paramsFile != "" {
+		data, err := os.ReadFile(*paramsFile)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(data, &params); err != nil {
+			return fmt.Errorf("parse params JSON: %w", err)
+		}
+		if params == nil {
+			return errors.New("params JSON must be an object, not null")
+		}
+	}
+	token, err := os.ReadFile(*tokenFile)
+	if err != nil {
+		return err
+	}
+	signer, err := deriveSigner(token)
+	if err != nil {
+		return err
+	}
+	client, err := connect(*address, *port, *timeout, signer)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
 	result, err := client.call(op, params)
 	if err != nil {
 		return err
@@ -134,8 +323,26 @@ func run(args []string) error {
 	return nil
 }
 
+func listenForwardPort(preferred int) (net.Listener, int, error) {
+	addresses := []int{preferred}
+	for port := 20000; port <= 60000; port++ {
+		if port != preferred {
+			addresses = append(addresses, port)
+		}
+	}
+	var lastErr error
+	for _, port := range addresses {
+		listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(port)))
+		if err == nil {
+			return listener, port, nil
+		}
+		lastErr = err
+	}
+	return nil, 0, fmt.Errorf("no free port available: %w", lastErr)
+}
+
 func usageError() error {
-	return errors.New("usage: ssh-frps-client keygen --token-file FILE | (hello|status|ports) --address YGG_IPV6 --token-file FILE [--port 22] [--timeout 15s]")
+	return errors.New("usage: ssh-frps-client keygen --token-file FILE | (hello|status|ports) --address YGG_IPV6 --token-file FILE [--port 22] [--timeout 15s] | serve --address YGG_IPV6 --token-file FILE [--auto-ports] [--forward LOCAL=HOST:PORT] [--socks 127.0.0.1:1080] | rpc OP --address YGG_IPV6 --token-file FILE [--params-file JSON]")
 }
 
 func deriveSigner(token []byte) (ssh.Signer, error) {

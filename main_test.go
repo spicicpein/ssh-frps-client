@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"net"
 	"strings"
 	"testing"
 
@@ -67,4 +68,67 @@ func TestReadLimitedLine(t *testing.T) {
 	if err != io.EOF {
 		t.Fatalf("expected EOF, got %v", err)
 	}
+}
+
+func TestParseForwardSpec(t *testing.T) {
+	local, target, err := parseForwardSpec("3389=127.0.0.1:3389")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local != 3389 || target != "127.0.0.1:3389" {
+		t.Fatalf("unexpected parse: %d -> %s", local, target)
+	}
+	local, target, err = parseForwardSpec("8080=[200:1234::1]:80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if local != 8080 || target != "[200:1234::1]:80" {
+		t.Fatalf("unexpected IPv6 parse: %d -> %s", local, target)
+	}
+	for _, invalid := range []string{"", "abc=host:80", "0=host:80", "80=host:0", "80=host", "80=host:99999"} {
+		if _, _, err := parseForwardSpec(invalid); err == nil {
+			t.Errorf("expected %q to fail", invalid)
+		}
+	}
+}
+
+func TestValidateLoopbackListen(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:1080", "[::1]:1080"} {
+		if err := validateLoopbackListen(addr); err != nil {
+			t.Errorf("expected %q to be allowed: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"0.0.0.0:1080", "192.168.1.5:1080", "localhost:1080", "127.0.0.1:99999"} {
+		if err := validateLoopbackListen(addr); err == nil {
+			t.Errorf("expected %q to be rejected", addr)
+		}
+	}
+}
+
+func TestSOCKSRejectsUnsupportedCommand(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	done := make(chan struct{})
+	go func() { defer close(done); handleSOCKS(serverSide, nil) }()
+	if _, err := clientSide.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(clientSide, buf); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, []byte{5, 0}) {
+		t.Fatalf("unexpected auth response: %x", buf)
+	}
+	if _, err := clientSide.Write([]byte{5, 2, 0, 1}); err != nil { // BIND is unsupported
+		t.Fatal(err)
+	}
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(clientSide, reply); err != nil {
+		t.Fatal(err)
+	}
+	if reply[0] != 5 || reply[1] != 7 {
+		t.Fatalf("expected command-not-supported response, got %x", reply)
+	}
+	_ = clientSide.Close()
+	<-done
 }
